@@ -49,6 +49,7 @@ It started from the kit's `plan-verify` sample and adds three changes, each meas
 | `taskbridge.py` | Serve protocol and MCP client (from the PLE kit) |
 | `requirements.txt` | Pinned `anthropic`, `openai`, `websockets` |
 | `submission.yaml` | Model, build and serve commands, `env:` settings |
+| `writeup/` | Draft writeup, figures, run summary (`results/runs.csv`) and the scripts that build them |
 | `artifacts/` | Dev-set outputs written by `eval/run.py` (added before submission) |
 
 ## Running it

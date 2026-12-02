@@ -1,0 +1,8 @@
+run,config,model,task,score,measured,status,minutes,input_tokens,cached_tokens,cache_share,output_tokens,est_cost_usd
+plan-verify-20261202-192219,,anthropic/claude-opus-5-5,wind-diaphragm-shear,0.0,False,evaluator: RuntimeError,0.0,0,0,,0,
+plan-verify-20261202-192219,,anthropic/claude-opus-5-5,seismic-diaphragm-shear,0.0,False,evaluator: RuntimeError,0.0,0,0,,0,
+plan-verify-20261202-205813,"baseline (OpenAI-compat, max effort)",anthropic/claude-opus-5-5,wind-diaphragm-shear,0.242857,True,ok,46.2,6985637,0,0.0,124697,30.44
+plan-verify-20261202-205813,"baseline (OpenAI-compat, max effort)",anthropic/claude-opus-5-5,seismic-diaphragm-shear,0.0,False,not started: your harness exited before its model produced any output,0.1,0,0,,0,
+plan-verify-20261202-225604,+ compaction,anthropic/claude-opus-5-5,wind-diaphragm-shear,0.21746,True,ok,25.7,5891665,0,0.0,107583,25.72
+plan-verify-20261203-000409,"native API + caching, high effort",anthropic/claude-opus-5-5,wind-diaphragm-shear,0.292063,True,ok,45.7,14015465,13628496,0.972,143766,7.54
+plan-verify-20261203-011255,"native API + caching, high effort",anthropic/claude-opus-5-5,seismic-diaphragm-shear,0.0,True,harness: NonZeroAgentExitCodeError,2.4,276427,228265,0.826,13180,0.55
