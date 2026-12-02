@@ -1,49 +1,70 @@
-# plan-verify: planner, worker, and verifier on Claude Opus 5.5
+# plan-verify: a cached, MCP-aware planner–worker–verifier harness for PLE
 
-Builds on [`minimal`](../minimal/) by running the same agent loop across three
-distinct roles (planner, worker, and verifier) in separate conversations using
-`google-cloud/claude-opus-5-5`. Run `diff -u ../minimal/serve.py serve.py` to
-see the exact changes from `minimal`.
+An agent harness for [Physical-Engineering's Last Exam (PLE)](https://github.com/google-research/ple).
+It started from the kit's `plan-verify` sample and adds three changes, each measured on the dev set:
+
+1. **Native Claude Messages API with prompt caching.** Anthropic's OpenAI-compatible
+   endpoint ignores `cache_control`, so every turn re-billed the whole conversation.
+   For Claude models the harness now calls the native API and keeps the history
+   append-only; on `wind-diaphragm-shear` about 97% of input tokens were read from cache and the
+   cost per task fell from about $30 to about $7.5.
+2. **Task MCP servers.** The harness connects to every MCP server the task lists and
+   offers their tools (documents, spreadsheets, email, CAD) to all three roles: directly
+   when the tool set is small, through `mcp_find` / `mcp_call` when it is large.
+3. **High reasoning effort** instead of max (`REASONING_EFFORT` in `submission.yaml`).
 
 ## How it works
 
-`agent()` wraps `minimal`'s tool-calling loop (including backoff retries and
-context-overflow trimming) as a reusable function that takes a message history,
-a tool list, and a step deadline. `solve()` calls it across three stages:
+`solve()` in `serve.py` runs three roles, each in its own conversation:
 
-1. The planner (`bash`, `read_file`) explores the project files and writes a
-   structured plan covering each required deliverable, its path and format, the
-   engineering method, and how to verify the result.
-2. The worker (`bash`, `read_file`, `write_file`) takes the task instruction and the planner's plan, produces the deliverables, and writes the summary used as `final_message`.
-3. The verifier (`bash`, `read_file`) starts a fresh conversation containing
-   only the task instruction, the plan, and the worker's summary (without the
-   worker's intermediate reasoning). It inspects the generated deliverables and
-   replies either `PASS` or a numbered list of issues. Any issues are fed back
-   into the worker's conversation for a fix round (up to two verify-and-fix
-   rounds total).
-
-### Time budget allocation
+1. **Planner** (read-only tools + the task's MCP tools for look-ups) inspects the project
+   files and writes a plan: each deliverable, its path and format, the method, and how to check it.
+2. **Worker** (bash, read_file, write_file, MCP tools) carries out the plan and writes the
+   deliverables; its last answer is the task's final message.
+3. **Verifier** (read-only) starts fresh with only the task, the plan and the worker's summary,
+   opens every deliverable, and replies `PASS` or a numbered list of gaps. Gaps go back to the
+   worker for up to two fix rounds while time allows.
 
 | Step | Wraps up when |
 |---|---|
-| Planner | 10% of total task time is used (`PLAN_SHARE`) |
-| Worker | 25% of total task time remains (`CHECK_SHARE`) |
-| Verifier | 12.5% of total task time remains |
+| Planner | 10% of the task time is used (`PLAN_SHARE`) |
+| Worker | 25% of the task time remains (`CHECK_SHARE`) |
+| Verifier | 12.5% of the task time remains |
 | Fix round | 4 minutes remain (`WRAP_UP_SEC`) |
 
-A verification or fix step only starts if at least 2 minutes remain before its
-wrap-up deadline (`MIN_STEP_SEC`); otherwise it is skipped so the harness
-doesn't start a toolless turn. Each step's final wrap-up call gets up to 4
-minutes (`WRAP_UP_SEC`). Like `minimal`, this starter does not call task MCP
-servers, so `kit check` prints a warning at the `mcp` stage.
+### Model routes
+
+| Model | Route | Context handling |
+|---|---|---|
+| Claude (`ANTHROPIC_BASE_URL` set) | Native Messages API, adaptive thinking, `cache_control` on the system prompt and newest turn | Append-only history (required by Claude's preserved thinking); tool output capped at 12,000 characters before it is first sent |
+| Any other model | OpenAI-compatible Chat Completions | Tool results older than the 6 newest cut to 1,500 characters (`KEEP_FULL`, `OLD_KEEP`) |
+
+`NATIVE_ANTHROPIC=0` under `env:` forces the OpenAI-compatible route for Claude too.
+
+## Files
 
 | File | Purpose |
 |---|---|
-| `serve.py` | Multi-role loop, time budgeting, and role prompts |
-| `taskbridge.py` | Serve protocol implementation (shared across Python samples) |
-| `requirements.txt` | Pinned `openai` and `websockets` dependencies |
-| `submission.yaml` | Model declaration, build command, and server startup command |
+| `serve.py` | Roles, agent loops (native and OpenAI-compatible), MCP client wiring, time budget |
+| `taskbridge.py` | Serve protocol and MCP client (from the PLE kit) |
+| `requirements.txt` | Pinned `anthropic`, `openai`, `websockets` |
+| `submission.yaml` | Model, build and serve commands, `env:` settings |
+| `artifacts/` | Dev-set outputs written by `eval/run.py` (added before submission) |
 
-## Customizing
+## Running it
 
-You can switch `model_api` in `submission.yaml` to any model in [`docs/models.md`](../../docs/models.md). The code reads `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `MODEL_NAME`, and `MAX_OUTPUT_TOKENS` (default `32000`, configurable under `env:`). Role prompts (`PLANNER`, `WORKER`, `VERIFIER`) and time-share constants live at the top of `serve.py`.
+From a clone of the PLE kit, with this repository next to it and keys in an env file outside both:
+
+```bash
+uv run python -m kit check ../my-harness --env-file ../local.env
+uv run python eval/run.py ../my-harness --env-file ../local.env --tasks wind-diaphragm-shear
+```
+
+On Apple-silicon Macs, Harbor builds its egress-control sidecar image for arm64 while task
+containers run as amd64; rebuild that image with `docker build --platform linux/amd64` under
+the same tag if tasks fail at start with "does not provide the specified platform (linux/amd64)".
+
+## License
+
+Apache 2.0 (see `LICENSE`). `taskbridge.py` and the starting `serve.py` are from the PLE kit
+(Copyright 2026 Google LLC, Apache 2.0).
