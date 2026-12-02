@@ -50,7 +50,14 @@ WRAP_UP = {
     "role": "user",
     "content": "Time is up for this step. Stop and reply with your answer.",
 }
-RESULT_CHARS = 20_000  # a longer tool result loses its middle
+RESULT_CHARS = 12_000  # a longer tool result loses its middle
+# Every call re-sends the whole conversation, so old tool output dominates the
+# input tokens. Once a tool result is older than the KEEP_FULL newest ones, it
+# is cut to OLD_KEEP characters, in place and only once, so the cached prefix
+# stays stable. The model can re-run a tool to see a cut result again.
+KEEP_FULL = int(os.environ.get("KEEP_FULL", "6"))
+OLD_KEEP = int(os.environ.get("OLD_KEEP", "1500"))
+OLD_NOTE = "\n[... older output cut to save context; run the tool again if needed]"
 # Seconds between retries once the SDK's own quick retries are exhausted.
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # How endpoints word a 400 saying the conversation no longer fits the context
@@ -310,6 +317,28 @@ async def shorten(session, messages):
   return True
 
 
+def compact(messages):
+  """Cuts tool results older than the `KEEP_FULL` newest to `OLD_KEEP` chars.
+
+  Each result is cut at most once (it then ends with `OLD_NOTE`), so earlier
+  turns do not change again and stay cacheable.
+
+  Args:
+    messages: The conversation, modified in place.
+
+  Returns:
+    How many tool results were cut.
+  """
+  tools = [m for m in messages if m["role"] == "tool"]
+  cut = 0
+  for m in tools[: max(0, len(tools) - KEEP_FULL)]:
+    content = m["content"]
+    if len(content) > OLD_KEEP + len(OLD_NOTE) and not content.endswith(OLD_NOTE):
+      m["content"] = content[:OLD_KEEP] + OLD_NOTE
+      cut += 1
+  return cut
+
+
 def conversation(system, session, prompt):
   """Creates the initial `[system, user]` message list for a role.
 
@@ -428,6 +457,7 @@ async def agent(session, messages, tools, until, final=False):
       messages.append(
           {"role": "tool", "tool_call_id": call["id"], "content": content}
       )
+    compact(messages)
     if left is not None:
       messages[-1]["content"] += (
           f"\n[{int((session.time_left() - until) // 60)} minutes left for this"
