@@ -32,6 +32,7 @@ import json
 import os
 import re
 
+import anthropic
 import openai
 import taskbridge
 
@@ -98,6 +99,18 @@ MAX_TOOLS = 128
 # before any bytes arrive, so the timeout matches the egress proxy's 30-minute
 # idle limit.
 client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
+
+# Claude models go through the native Messages API when the evaluator gives its
+# URL: Anthropic's OpenAI-compatible endpoint ignores cache_control, so there
+# every turn re-bills the whole conversation. NATIVE_ANTHROPIC=0 turns it off.
+NATIVE = (
+    "claude" in MODEL.lower()
+    and bool(os.environ.get("ANTHROPIC_BASE_URL"))
+    and os.environ.get("NATIVE_ANTHROPIC", "1") != "0"
+)
+aclient = (
+    anthropic.AsyncAnthropic(max_retries=5, timeout=1800) if NATIVE else None
+)
 
 PLANNER = """You plan an engineering task that another engineer will carry out in a Linux container with no internet \
 access. Inspect the task's files with your tools (bash starts in {workdir}), but do not create or change any file. \
@@ -533,6 +546,8 @@ async def agent(session, messages, tools, until, final=False):
   Returns:
     The final text response produced by this agent step.
   """
+  if NATIVE:
+    return await agent_native(session, messages, tools, until, final)
   # head: the start of an answer cut off at the output limit
   nudges, head, waits = 0, "", iter(RETRY_WAITS)
   while True:
@@ -622,6 +637,160 @@ async def agent(session, messages, tools, until, final=False):
           f"\n[{int((session.time_left() - until) // 60)} minutes left for this"
           " step]"
       )
+
+
+def native_tools(tools):
+  """Converts OpenAI function-tool definitions to Messages API tools."""
+  return [
+      {
+          "name": t["function"]["name"],
+          "description": t["function"].get("description", ""),
+          "input_schema": t["function"]["parameters"],
+      }
+      for t in tools
+  ]
+
+
+def native_request(messages):
+  """Splits `messages` into the system text and the turns, with cache marks.
+
+  The stored history is append-only (Claude's preserved thinking rejects edited
+  turns), so the marks go on a copy: the system prompt and the newest block.
+
+  Args:
+    messages: `[system, ...]` where later entries are Messages API turns.
+
+  Returns:
+    `(system, turns)` for `messages.stream`.
+  """
+  system = [{
+      "type": "text",
+      "text": messages[0]["content"],
+      "cache_control": {"type": "ephemeral"},
+  }]
+  turns = list(messages[1:])
+  last = turns[-1]
+  content = last["content"]
+  if isinstance(content, str):
+    content = [{"type": "text", "text": content}]
+  content = list(content)
+  content[-1] = {**content[-1], "cache_control": {"type": "ephemeral"}}
+  turns[-1] = {**last, "content": content}
+  return system, turns
+
+
+async def agent_native(session, messages, tools, until, final=False):
+  """`agent` on Claude's native Messages API, keeping the history append-only.
+
+  Tool results are bounded by `clip` before they are first sent and never
+  changed afterwards, so cached prefixes and thinking blocks stay valid.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+    messages: `[system message, ...Messages API turns]`, appended to in place.
+    tools: OpenAI tool definitions for this role.
+    until: Remaining-time threshold (seconds) at which the step wraps up.
+    final: Whether to record responses in `session.final_message`.
+
+  Returns:
+    The final text response of this step.
+  """
+  specs = native_tools(tools)
+  nudges, head, waits = 0, "", iter(RETRY_WAITS)
+  while True:
+    left = session.time_left()
+    wrap_up = left is not None and left < until
+    if wrap_up and messages[-1:] != [WRAP_UP]:
+      messages.append(dict(WRAP_UP))
+    if left is None:
+      timeout = None
+    elif wrap_up:
+      timeout = min(WRAP_UP_SEC, left)
+    else:
+      timeout = left - until
+    system, turns = native_request(messages)
+
+    async def call():
+      async with aclient.messages.stream(
+          model=MODEL,
+          max_tokens=MAX_OUTPUT_TOKENS,
+          system=system,
+          messages=turns,
+          tools=specs,
+          tool_choice={"type": "none" if wrap_up else "auto"},
+          thinking={"type": "adaptive"},
+          output_config={"effort": EFFORT},
+      ) as stream:
+        return await stream.get_final_message()
+
+    try:
+      reply = await asyncio.wait_for(call(), timeout)
+    except asyncio.TimeoutError:
+      if wrap_up:
+        return head
+      continue
+    except (anthropic.APIConnectionError, anthropic.APIStatusError) as exc:
+      status = getattr(exc, "status_code", None)
+      wait = next(waits, None)
+      if wait is None or not (
+          status is None or status in (408, 409, 429, 529) or status >= 500
+      ):
+        raise
+      if left is not None and left > until:
+        wait = min(wait, left - until)
+      await session.log(f"model call failed ({str(exc)[:200]}); again in {wait:.0f} s")
+      await asyncio.sleep(wait)
+      continue
+    waits = iter(RETRY_WAITS)
+    u = reply.usage
+    cached = u.cache_read_input_tokens or 0
+    await session.usage(
+        MODEL,
+        u.input_tokens + cached + (u.cache_creation_input_tokens or 0),
+        u.output_tokens,
+        cached,
+    )
+    blocks = [b.model_dump(exclude_none=True) for b in reply.content]
+    text = head + "".join(b.get("text", "") for b in blocks if b["type"] == "text")
+    calls = [b for b in blocks if b["type"] == "tool_use"]
+    cut = reply.stop_reason == "max_tokens"
+    if final and text:
+      session.final_message = text
+    if blocks:
+      messages.append({"role": "assistant", "content": blocks})
+    if calls:
+      results = []
+      for b in calls:
+        if wrap_up:
+          content = "not run: time is up for this step"
+        else:
+          await session.log(f"{b['name']} {json.dumps(b['input'])[:200]}")
+          content = await run_tool(
+              session, {"name": b["name"], "arguments": json.dumps(b["input"])}
+          )
+        results.append(
+            {"type": "tool_result", "tool_use_id": b["id"], "content": content}
+        )
+      if left is not None and not wrap_up:
+        results.append({
+            "type": "text",
+            "text": f"[{int((session.time_left() - until) // 60)} minutes left for this step]",
+        })
+      messages.append({"role": "user", "content": results})
+      if not wrap_up:
+        nudges, head = 0, ""
+        continue
+    if wrap_up or (text and not cut and not calls) or nudges == MAX_NUDGES:
+      return text
+    nudges, head = nudges + 1, text
+    messages.append({
+        "role": "user",
+        "content": (
+            "Your reply was cut off; continue where it stopped."
+            if cut
+            else "Continue, and finish with your answer."
+        ),
+    })
 
 
 async def solve(session):
