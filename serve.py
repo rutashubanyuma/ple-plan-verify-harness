@@ -87,6 +87,10 @@ CHECK_SHARE = 0.25
 # wrap-up
 MIN_STEP_SEC = 120
 MAX_FIX_ROUNDS = 2
+# The task's MCP tools are offered as functions up to this much JSON; a larger
+# set is listed by name and reached through mcp_find and mcp_call.
+DIRECT_MCP_CHARS = 40_000
+MAX_TOOLS = 128
 
 # The evaluator sets OPENAI_BASE_URL and OPENAI_API_KEY for every model.
 # The SDK handles quick retries; recover() handles longer backoffs. Because
@@ -111,6 +115,20 @@ engineer's summary of what was delivered. Open every deliverable with your tools
 it against the task: the path, the format, every part the task asks for, and the key numbers, recomputed. Do not \
 create or change any file. If everything holds, reply with the single word PASS and nothing else. Otherwise reply \
 with a numbered list of the gaps, each specific enough to fix."""
+
+
+MCP_DIRECT = """
+
+The task also offers its own tools (the functions named <server>__<tool>): use them for its documents, \
+spreadsheets, email, CAD and other project applications."""
+
+MCP_CATALOG = """
+
+The task also offers its own tools for its project applications, listed below by server. Call mcp_find to see a \
+tool's parameters, then mcp_call to run it.
+{catalog}"""
+
+MCP_READ_ONLY = """ Use the task's own tools only to look things up, not to send, create or change anything."""
 
 
 def tool(name, description, **params):
@@ -153,6 +171,137 @@ TOOLS = [
     ),
 ]
 READ_ONLY = TOOLS[:2]
+MCP_META = [
+    {
+        "type": "function",
+        "function": {
+            "name": "mcp_find",
+            "description": (
+                "Show the description and parameters of the task's own tools"
+                " that match a query."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mcp_call",
+            "description": "Run one of the task's own tools.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tool": {"type": "string"},
+                    "arguments": {"type": "object"},
+                },
+                "required": ["tool", "arguments"],
+            },
+        },
+    },
+]
+
+
+class Mcp:
+  """The task's MCP servers and their tools, keyed by `<server>__<tool>`."""
+
+  def __init__(self):
+    self.tools = {}  # name -> (client, tool spec)
+    self.functions = []  # OpenAI tool definitions to add to every role
+    self.prompt = ""  # system-prompt note describing them
+
+  async def connect(self, session):
+    """Connects to each server in `session.mcp_servers` and lists its tools."""
+    for spec in session.mcp_servers or []:
+      client = taskbridge.MCPClient(session, spec["url"], client="plan-verify")
+      try:
+        await client.initialize()
+        tools = await client.list_tools()
+      except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
+        await session.log(f"MCP server {spec.get('name')} unavailable: {exc}")
+        continue
+      for t in tools:
+        name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{spec['name']}__{t['name']}")
+        while name in self.tools:
+          name += "_"
+        self.tools[name[:64]] = (client, t)
+      await session.log(f"MCP server {spec['name']}: {len(tools)} tools")
+    if not self.tools:
+      return
+    direct = [
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": (t.get("description") or t["name"])[:1024],
+                "parameters": {
+                    k: v
+                    for k, v in (t.get("inputSchema") or {}).items()
+                    if k != "$schema"
+                } or {"type": "object", "properties": {}},
+            },
+        }
+        for name, (_, t) in self.tools.items()
+    ]
+    if (
+        len(json.dumps(direct)) <= DIRECT_MCP_CHARS
+        and len(TOOLS) + len(direct) <= MAX_TOOLS
+    ):
+      self.functions, self.prompt = direct, MCP_DIRECT
+      return
+    servers = {}
+    for name in self.tools:
+      servers.setdefault(name.split("__", 1)[0], []).append(name)
+    self.functions = MCP_META
+    self.prompt = MCP_CATALOG.format(
+        catalog="\n".join(f"{s}: {', '.join(n)}" for s, n in servers.items())
+    )
+
+  def find(self, query):
+    """Returns the schemas of up to 8 tools whose name or description match."""
+    words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
+
+    def score(item):
+      name, (_, t) = item
+      text = f"{name} {t.get('description') or ''}".lower()
+      return (query == name) * 100 + sum(w in name.lower() for w in words) * 3 + sum(
+          w in text for w in words
+      )
+
+    best = [i for i in sorted(self.tools.items(), key=score, reverse=True)[:8] if score(i) > 0]
+    if not best:
+      return f"no tool matches {query!r}; the names are listed in the system prompt"
+    return clip("\n\n".join(
+        f"{name}: {(t.get('description') or '')[:400]}\nparameters:"
+        f" {json.dumps(t.get('inputSchema') or {})}"
+        for name, (_, t) in best
+    ))
+
+  async def call(self, name, arguments):
+    """Runs tool `name` and returns its result as text."""
+    if name not in self.tools:
+      return f"error: there is no task tool named {name}; call mcp_find"
+    client, t = self.tools[name]
+    result = await client.call_tool(t["name"], arguments or {})
+    parts = []
+    for item in result.get("content") if isinstance(result.get("content"), list) else []:
+      kind = item.get("type") if isinstance(item, dict) else None
+      if kind == "text":
+        parts.append(str(item.get("text", "")))
+      elif kind in ("resource", "resource_link"):
+        parts.append(json.dumps(item)[:RESULT_CHARS])
+      else:
+        parts.append(f"[{kind or 'unknown'} content not shown]")
+    if not parts and result.get("structuredContent") is not None:
+      parts.append(json.dumps(result["structuredContent"]))
+    text = "\n".join(parts) or "(no content)"
+    return clip(f"error: {text}" if result.get("isError") else text)
+
+
+MCP = Mcp()
 
 
 def clip(text):
@@ -244,9 +393,15 @@ async def run_tool(session, fn):
           f"wrote {await session.write_file(args['path'], args['content'])}"
           f" bytes to {args['path']}"
       )
+    if name == "mcp_find":
+      return MCP.find(str(args.get("query", "")))
+    if name == "mcp_call":
+      return await MCP.call(str(args.get("tool", "")), args.get("arguments"))
+    if name in MCP.tools:
+      return await MCP.call(name, args)
     return f"error: there is no tool named {name}"
-  # ValueError: content with an unpaired surrogate
-  except (taskbridge.TaskError, KeyError, ValueError) as exc:
+  # ValueError: content with an unpaired surrogate; RuntimeError: MCP failure
+  except (taskbridge.TaskError, KeyError, ValueError, RuntimeError) as exc:
     return f"error: {type(exc).__name__}: {exc}"
 
 
@@ -351,7 +506,11 @@ def conversation(system, session, prompt):
     A two-element list of OpenAI chat message dictionaries.
   """
   return [
-      {"role": "system", "content": system.format(workdir=session.workdir)},
+      {
+          "role": "system",
+          "content": system.format(workdir=session.workdir) + MCP.prompt
+          + (MCP_READ_ONLY if MCP.prompt and system is not WORKER else ""),
+      },
       {"role": "user", "content": prompt},
   ]
 
@@ -501,15 +660,19 @@ async def solve(session):
     return left is None or left - wrap_up >= MIN_STEP_SEC
 
   task = session.instruction
+  global MCP
+  MCP = Mcp()
+  await MCP.connect(session)
+  tools, read_only = TOOLS + MCP.functions, READ_ONLY + MCP.functions
   plan = await agent(
       session,
       conversation(PLANNER, session, task),
-      READ_ONLY,
+      read_only,
       until(1 - PLAN_SHARE),
   )
   await session.log(f"plan: {plan[:1000]}")
   work = conversation(WORKER, session, f"{task}\n\n## Plan\n{plan}")
-  summary = await agent(session, work, TOOLS, until(CHECK_SHARE), final=True)
+  summary = await agent(session, work, tools, until(CHECK_SHARE), final=True)
   for _ in range(MAX_FIX_ROUNDS):
     if not time_for(until(CHECK_SHARE / 2)):
       break
@@ -520,7 +683,7 @@ async def solve(session):
     verdict = await agent(
         session,
         conversation(VERIFIER, session, review),
-        READ_ONLY,
+        read_only,
         until(CHECK_SHARE / 2),
     )
     await session.log(f"verifier: {verdict[:1000]}")
@@ -539,7 +702,7 @@ async def solve(session):
         ),
     })
     summary = (
-        await agent(session, work, TOOLS, WRAP_UP_SEC, final=True) or summary
+        await agent(session, work, tools, WRAP_UP_SEC, final=True) or summary
     )
   return summary or session.final_message
 
