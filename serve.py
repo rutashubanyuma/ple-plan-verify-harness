@@ -29,6 +29,7 @@ not to modify any files.
 
 import asyncio
 import json
+import shlex
 import os
 import re
 
@@ -317,6 +318,10 @@ class Mcp:
 MCP = Mcp()
 
 
+class ModelUnavailable(RuntimeError):
+  """The model call failed for good: retries ran out or the error is final."""
+
+
 def clip(text):
   """Truncates `text` in the middle if it exceeds `RESULT_CHARS` characters.
 
@@ -583,7 +588,7 @@ async def agent(session, messages, tools, until, final=False):
     except openai.APIError as exc:
       if await recover(session, messages, exc, waits, until):
         continue
-      raise
+      raise ModelUnavailable(f"{type(exc).__name__}: {str(exc)[:300]}") from exc
     waits = iter(RETRY_WAITS)
     if reply.usage:
       details = getattr(reply.usage, "prompt_tokens_details", None)
@@ -735,7 +740,7 @@ async def agent_native(session, messages, tools, until, final=False):
       if wait is None or not (
           status is None or status in (408, 409, 429, 529) or status >= 500
       ):
-        raise
+        raise ModelUnavailable(f"{type(exc).__name__}: {str(exc)[:300]}") from exc
       if left is not None and left > until:
         wait = min(wait, left - until)
       await session.log(f"model call failed ({str(exc)[:200]}); again in {wait:.0f} s")
@@ -832,6 +837,60 @@ async def solve(session):
   global MCP
   MCP = Mcp()
   await MCP.connect(session)
+  try:
+    await session.exec(f"touch {START_MARK}")
+  except (taskbridge.TaskError, RuntimeError, ValueError):
+    pass
+  try:
+    return await steps(session, task, until, time_for)
+  except ModelUnavailable as exc:
+    # Without this the bridge reports an error and nothing is graded; ending
+    # normally lets the graders score the files already on disk.
+    await session.log(f"model unavailable, ending with the work so far: {exc}")
+    return session.final_message or await partial_summary(session, exc)
+
+
+START_MARK = "/tmp/.harness_start"
+
+
+async def partial_summary(session, exc):
+  """Builds a final message listing the files written before the model failed.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+    exc: The `ModelUnavailable` error that stopped the run.
+
+  Returns:
+    A short final message naming the reason and the files written so far.
+  """
+  try:
+    found = await session.exec(
+        f"find {shlex.quote(session.workdir)} -type f -newer {START_MARK}"
+        " -not -path '*/.*'"
+        " 2>/dev/null | head -100"
+    )
+    files = found["output"].strip()
+  except (taskbridge.TaskError, RuntimeError, ValueError, KeyError):
+    files = ""
+  return (
+      "The run stopped early because the model became unavailable"
+      f" ({str(exc)[:200]}). Deliverables written before it stopped:\n"
+      + (files or "(none found)")
+  )
+
+
+async def steps(session, task, until, time_for):
+  """Runs the planner, worker, and verifier steps.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+    task: The task instruction.
+    until: Maps a share of total time to a wrap-up threshold in seconds.
+    time_for: Checks whether a step fits before a wrap-up threshold.
+
+  Returns:
+    The worker's final summary.
+  """
   tools, read_only = TOOLS + MCP.functions, READ_ONLY + MCP.functions
   plan = await agent(
       session,
